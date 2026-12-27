@@ -1,20 +1,32 @@
 diff --git a/.env.example b/.env.example
-index 6f11225..077e5bd 100644
+index bc0a443..6de8cbe 100644
 --- a/.env.example
 +++ b/.env.example
-@@ -45,6 +45,7 @@
- # OPENAI_API_KEY=sk-...                          # Activates both the OpenAI-compatible LLM provider (DeepSeek, SiliconFlow, vLLM, LM Studio, Ollama via `/v1`) and OpenAI embeddings. Set OPENAI_API_KEY_FOR_LLM=false to scope it to embeddings only.
+@@ -50,6 +50,7 @@
+ # OPENAI_API_KEY=sk-...                          # Used by AGENTMEMORY_LLM_PROVIDER=openai (OpenAI-compatible: DeepSeek, SiliconFlow, vLLM, LM Studio, Ollama via `/v1`) and by EMBEDDING_PROVIDER=openai
  # OPENAI_BASE_URL=https://api.openai.com         # Override for OpenAI-compatible providers
  # OPENAI_MODEL=gpt-5.6-luna                      # Default OpenAI-compatible chat model
 +# OPENAI_EXTRA_BODY={"provider":{"order":["deepinfra"]}}  # JSON object merged into every chat request (e.g. OpenRouter provider routing); agentmemory's own fields win
- # OPENAI_API_KEY_FOR_LLM=false                   # Skip OpenAI auto-detection for LLM; key stays active for embeddings
  
  # ANTHROPIC_API_KEY=sk-ant-...
+ # ANTHROPIC_MODEL=claude-sonnet-5                # Default Anthropic model
+diff --git a/deploy/runtime/worker-compose.yaml b/deploy/runtime/worker-compose.yaml
+index 8d9f83e..c3db490 100644
+--- a/deploy/runtime/worker-compose.yaml
++++ b/deploy/runtime/worker-compose.yaml
+@@ -79,6 +79,7 @@ containers:
+       OPENAI_API_KEY_FOR_LLM: "${OPENAI_API_KEY_FOR_LLM:-}"
+       OPENAI_BASE_URL: "${OPENAI_BASE_URL:-}"
+       OPENAI_MODEL: "${OPENAI_MODEL:-}"
++      OPENAI_EXTRA_BODY: "${OPENAI_EXTRA_BODY:-}"
+       OPENAI_EMBEDDING_API_KEY: "${OPENAI_EMBEDDING_API_KEY:-}"
+       OPENAI_EMBEDDING_BASE_URL: "${OPENAI_EMBEDDING_BASE_URL:-}"
+       OPENAI_EMBEDDING_MODEL: "${OPENAI_EMBEDDING_MODEL:-}"
 diff --git a/src/providers/openai.ts b/src/providers/openai.ts
-index 46500cf..66a00ef 100644
+index 5186184..8f14d6b 100644
 --- a/src/providers/openai.ts
 +++ b/src/providers/openai.ts
-@@ -43,6 +43,9 @@ const DEFAULT_TIMEOUT_MS = 60_000;
+@@ -42,6 +42,9 @@ const DEFAULT_TIMEOUT_MS = 60_000;
   *                              thinking models). Set to "none" to ensure
   *                              message.content is populated instead of only
   *                              message.reasoning.
@@ -24,7 +36,7 @@ index 46500cf..66a00ef 100644
   */
  export class OpenAIProvider implements MemoryProvider {
    name = "openai";
-@@ -51,6 +54,7 @@ export class OpenAIProvider implements MemoryProvider {
+@@ -50,6 +53,7 @@ export class OpenAIProvider implements MemoryProvider {
    private maxTokens: number;
    private baseUrl: string;
    private reasoningEffort?: string;
@@ -40,15 +52,15 @@ index 46500cf..66a00ef 100644
      this.timeoutMs = resolveTimeout();
      this.azureApiVersion =
        getEnvVar("OPENAI_API_VERSION") || DEFAULT_AZURE_API_VERSION;
-@@ -78,6 +83,7 @@ export class OpenAIProvider implements MemoryProvider {
-   private async call(systemPrompt: string, userPrompt: string): Promise<string> {
+@@ -83,6 +88,7 @@ export class OpenAIProvider implements MemoryProvider {
+   ): Promise<string> {
      const url = buildChatUrl(this.baseUrl, this.isAzure, this.azureApiVersion);
      const body: Record<string, unknown> = {
 +      ...this.extraBody,
        model: this.model,
-       max_tokens: this.maxTokens,
+       [tokenParam]: this.maxTokens,
        stream: false,
-@@ -160,3 +166,16 @@ function parsePositiveInt(raw: string | null | undefined): number | undefined {
+@@ -181,3 +187,16 @@ function parsePositiveInt(raw: string | null | undefined): number | undefined {
    return Number.isFinite(n) && n > 0 ? n : undefined;
  }
  

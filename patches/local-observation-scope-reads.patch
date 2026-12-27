@@ -1,24 +1,34 @@
 diff --git a/src/functions/compress.ts b/src/functions/compress.ts
-index eb30b1c..69414d2 100644
+index 5724dbb..5fbcb12 100644
 --- a/src/functions/compress.ts
 +++ b/src/functions/compress.ts
-@@ -24,6 +24,7 @@ import type { MetricsStore } from "../eval/metrics-store.js";
- import { logger } from "../logger.js";
- import { createObservationSource, withoutObservationSource } from "./observation-source.js";
+@@ -18,6 +18,7 @@ import { HARD_BUDGET_CAP_MS, withinDeadline, withLlmDeadline } from "../provider
+ import { emitLiveEvent } from "../viewer/live-events.js";
+ import { withoutObservationSource } from "./observation-source.js";
  import { budgetLiveObservationSource } from "./observation-source-budget.js";
 +import { sessionObservationTotals } from "../state/observation-tally.js";
+ import { observationEmbedText } from "../state/memory-utils.js";
+ import { buildSyntheticCompression } from "./compress-synthetic.js";
  import { withKeyedLock } from "../state/keyed-mutex.js";
- import { scrubRecord, stripPrivateData } from "./privacy.js";
- 
-@@ -180,7 +181,7 @@ export function registerCompressFunction(
-         };
- 
-         const compressed = await withKeyedLock(`obs:${data.sessionId}`, async () => {
--          const existing = await kv.list<CompressedObservation>(KV.observations(data.sessionId));
-+          const existing = await sessionObservationTotals(kv, data.sessionId, data.observationId);
-           const bounded = budgetLiveObservationSource(candidate, existing);
-           await kv.set(KV.observations(data.sessionId), data.observationId, bounded);
-           return bounded;
+@@ -108,7 +109,7 @@ export function registerCompressFunction(
+       if (!needsCompression(stored) && !data.raw) return { skipped: true as const };
+       const fallback = "title" in stored ? stored : budgetLiveObservationSource(
+         buildSyntheticCompression(scrubRecord(stored)),
+-        await kv.list<CompressedObservation>(KV.observations(sessionId)),
++        await sessionObservationTotals(kv, sessionId, observationId),
+       );
+       const raw = compressionRaw(fallback);
+       if (!raw && !("title" in stored)) return { unavailable: true as const };
+@@ -207,8 +208,7 @@ export function registerCompressFunction(
+       const compressed = await withKeyedLock(`obs:${sessionId}`, async () => {
+         const current = await kv.get<StoredObservation>(KV.observations(sessionId), observationId);
+         if (!current || observationRevision(current) !== revision || !await matchesScope(data, current)) return null;
+-        const rows = await kv.list<CompressedObservation>(KV.observations(sessionId));
+-        const bounded = budgetLiveObservationSource(candidate, rows);
++        const bounded = budgetLiveObservationSource(candidate, await sessionObservationTotals(kv, sessionId, observationId));
+         await kv.set(KV.observations(sessionId), observationId, bounded);
+         attempt.resultRevision = observationRevision(bounded);
+         attempt.revisions.add(attempt.resultRevision);
 diff --git a/src/functions/observation-source-budget.ts b/src/functions/observation-source-budget.ts
 index e16748c..0d8c1e5 100644
 --- a/src/functions/observation-source-budget.ts
@@ -114,138 +124,159 @@ index e16748c..0d8c1e5 100644
 +  return budgetAgainst(rows, written, observationRowTotals(kept));
 +}
 diff --git a/src/functions/observe.ts b/src/functions/observe.ts
-index 2b695d8..bc426be 100644
+index 2dd7fd6..0c1e32a 100644
 --- a/src/functions/observe.ts
 +++ b/src/functions/observe.ts
-@@ -20,6 +20,7 @@ import { logger } from "../logger.js";
+@@ -22,6 +22,7 @@ import { logger } from "../logger.js";
  import { saveImageToDisk } from "../utils/image-store.js";
  import { withoutObservationSource } from "./observation-source.js";
  import { budgetLiveObservationSource } from "./observation-source-budget.js";
-+import { sessionObservationTotals } from "../state/observation-tally.js";
- 
- export function extractImage(d: unknown): string | undefined {
-   if (!d) return undefined;
-@@ -183,8 +184,13 @@ export function registerObserveFunction(
-       const promptRef = durable || typeof payload.eventId !== "string" ? obsId : payload.eventId;
- 
-       return withKeyedLock(`obs:${payload.sessionId}`, async () => {
--        const existing = await kv.list<CompressedObservation>(KV.observations(payload.sessionId));
--        const stored = durable ? existing.find((o) => o?.id === obsId) : undefined;
-+        // A session's observations grow without bound, and a scope bigger
-+        // than one engine frame can't be listed at all: the SDK drops the
-+        // connection and every in-flight call with it. Look the durable id up
-+        // directly, and take counts from the session's running totals.
-+        const stored = durable
-+          ? await kv.get<CompressedObservation>(KV.observations(payload.sessionId), obsId)
-+          : null;
-         if (stored) {
-           if (livePrompt) await recordLivePrompt(kv, payload.sessionId, livePrompt, promptRef);
-           await restoreIndexEntries(stored);
-@@ -194,8 +200,10 @@ export function registerObserveFunction(
++import { findSessionObservation, observationRowTotals, sessionObservationTotals } from "../state/observation-tally.js";
+ import { observationEmbedText } from "../state/memory-utils.js";
+ import { compressionRaw, markCompressionDispatchFailed, pendingCompression } from "./compression-state.js";
+ import { requestSummaryRefresh } from "./summary-state.js";
+@@ -308,12 +309,16 @@ export function registerObserveFunction(
            recordDedupSkip();
            return { deduplicated: true, sessionId: payload.sessionId };
          }
-+        const autoCompress = isAutoCompressEnabled();
-         if (maxObservationsPerSession && maxObservationsPerSession > 0) {
--          if (existing.length >= maxObservationsPerSession) {
-+          const totals = await sessionObservationTotals(kv, payload.sessionId);
-+          if (!totals || totals.rows >= maxObservationsPerSession) {
-             return {
-               success: false,
-               error: `Session observation limit reached (${maxObservationsPerSession})`,
-@@ -368,7 +376,7 @@ export function registerObserveFunction(
-         // Default path: build a zero-LLM synthetic compression so recall
-         // and BM25 search still work without burning the user's Claude
-         // token allocation on every tool invocation.
--        if (isAutoCompressEnabled()) {
-+        if (autoCompress) {
-           await sdk.trigger({
-             function_id: "mem::compress",
-             payload: {
-@@ -379,7 +387,10 @@ export function registerObserveFunction(
-             action: TriggerAction.Void(),
-           });
-         } else {
--          const synthetic = budgetLiveObservationSource(buildSyntheticCompression(raw), existing);
-+          const synthetic = budgetLiveObservationSource(
-+            buildSyntheticCompression(raw),
-+            await sessionObservationTotals(kv, payload.sessionId, obsId),
-+          );
-           await kv.set(
-             KV.observations(payload.sessionId),
-             obsId,
-@@ -414,7 +425,7 @@ export function registerObserveFunction(
-           obsId,
-           sessionId: payload.sessionId,
-           hook: payload.hookType,
--          compress: isAutoCompressEnabled() ? "llm" : "synthetic",
-+          compress: autoCompress ? "llm" : "synthetic",
-         });
-         return { observationId: obsId };
-       });
++        // A session's observations grow without bound, and a scope bigger
++        // than one engine frame can't be listed at all: the SDK drops the
++        // connection and every in-flight call with it. Sizes come from the
++        // session's running totals, and a durable id the point read misses is
++        // looked up through them, listing only when a row may be keyed elsewhere.
+         const direct = durable
+           ? await kv.get<CompressedObservation>(KV.observations(payload.sessionId), obsId).catch(() => null)
+           : null;
+         const keyed = direct?.id === obsId ? direct : undefined;
+-        const existing = keyed ? [] : await kv.list<CompressedObservation>(KV.observations(payload.sessionId));
+-        const stored = keyed ?? (durable ? existing.find((o) => o?.id === obsId) : undefined);
++        const stored = keyed ?? (durable ? await findSessionObservation(kv, payload.sessionId, obsId) : undefined);
+         if (stored) {
+           if (livePrompt) await recordLivePrompt(kv, payload.sessionId, livePrompt, promptRef);
+           await restoreIndexEntries(stored);
+@@ -356,12 +361,26 @@ export function registerObserveFunction(
+           if (finalizeIdleMs > 0) await scheduleSessionFinalize(kv, payload.sessionId, dueAt);
+         }
+         const cap = maxObservationsPerSession && maxObservationsPerSession > 0 ? maxObservationsPerSession : 0;
++        const totals = await sessionObservationTotals(kv, payload.sessionId, obsId);
++        // Choosing eviction victims needs the rows, and only a capped session
++        // at its cap pays for the list, which the cap keeps small.
++        const existing = cap > 0 && totals && totals.rows >= cap
++          ? await kv.list<CompressedObservation>(KV.observations(payload.sessionId))
++          : [];
++        if (cap > 0 && !totals) {
++          logger.warn("Session observation scope unreadable, skipping cap eviction", { sessionId: payload.sessionId, cap });
++        }
+         const plannedVictims = cap > 0 && existing.length >= cap
+           ? evictionCandidates(existing, obsId).slice(0, existing.length - cap + 1)
+           : [];
+         const plannedIds = new Set(plannedVictims.map((o) => o.id));
+         const unbudgeted = buildSyntheticCompression(raw);
+-        const synthetic = budgetLiveObservationSource(unbudgeted, existing.filter((o) => !plannedIds.has(o?.id)));
++        const synthetic = budgetLiveObservationSource(
++          unbudgeted,
++          plannedVictims.length > 0
++            ? observationRowTotals(existing.filter((o) => o?.id !== obsId && !plannedIds.has(o?.id)))
++            : totals,
++        );
+         let autoCompress = isAutoCompressEnabled() && compressionRaw(synthetic) !== null;
+         if (autoCompress) synthetic.compression = pendingCompression();
+         try {
+@@ -430,8 +449,8 @@ export function registerObserveFunction(
+           }
+           const evictedIds = new Set(evicted.map((o) => o.id));
+           if (plannedVictims.some((o) => !evictedIds.has(o.id))) {
+-            const retained = existing.filter((o) => !evictedIds.has(o?.id));
+-            const rebudgeted = budgetLiveObservationSource(unbudgeted, retained);
++            const retained = existing.filter((o) => o?.id !== obsId && !evictedIds.has(o?.id));
++            const rebudgeted = budgetLiveObservationSource(unbudgeted, observationRowTotals(retained));
+             if (JSON.stringify(rebudgeted.source) !== JSON.stringify(synthetic.source)) {
+               if (rebudgeted.source) synthetic.source = rebudgeted.source;
+               else delete synthetic.source;
 diff --git a/src/state/kv.ts b/src/state/kv.ts
-index a1b1ddc..c1da933 100644
+index 9eaa8e3..bb67842 100644
 --- a/src/state/kv.ts
 +++ b/src/state/kv.ts
-@@ -1,5 +1,6 @@
- import type { IIIClient } from 'iii-sdk'
- import { withKeyedLock } from './keyed-mutex.js'
-+import { noteObservationWrite } from './observation-tally.js'
+@@ -6,6 +6,8 @@ import { decodeCursor, encodeCursor } from './list-query.js'
+ import { resolveGraphScope, notifyGraphGenerationChange } from './graph-generation.js'
+ import { ensureGraphConsistency, noteGraphSnapshotWrite } from './graph-consistency.js'
+ import { withGraphIndexMutation, withGraphSnapshotIndexBarrier, withGraphSnapshotUnknownMutation } from './graph-retrieval-index.js'
++import { ObservationTally, type ObservationRowTotals } from './observation-tally.js'
++import type { CompressedObservation } from '../types.js'
  
  export type StateBackend = 'file' | 'redis'
  
-@@ -119,10 +120,12 @@ export class StateKV {
+@@ -142,6 +144,7 @@ export class StateKV {
+   private memoryWrites = 0
+   private slotSequence = 0
+   private readonly pendingSlots = new Map<string, PendingSlot>()
++  private readonly observationTally = new ObservationTally((scope) => this.list<CompressedObservation>(scope))
+ 
+   get slotWriteSequence(): number {
+     return this.slotSequence
+@@ -243,17 +246,19 @@ export class StateKV {
    }
  
    async set<T = unknown>(scope: string, key: string, value: T): Promise<T> {
--    return this.sdk.trigger<{ scope: string; key: string; value: T }, T>({
-+    const result = await this.sdk.trigger<{ scope: string; key: string; value: T }, T>({
-       function_id: 'state::set',
-       payload: { scope, key, value },
-     })
-+    noteObservationWrite(this, scope, key, value)
+-    return this.mutate(scope, key, (resolvedScope) =>
++    const result = await this.mutate(scope, key, (resolvedScope) =>
+       this.sdk.trigger<{ scope: string; key: string; value: T }, T>({
+         function_id: 'state::set',
+         payload: { scope: resolvedScope, key, value },
+       }),
+       { value },
+     )
++    this.observationTally.noteWrite(scope, key, value)
 +    return result
    }
  
    async update<T = unknown>(scope: string, key: string, ops: UpdateOp[]): Promise<T> {
-@@ -135,17 +138,20 @@ export class StateKV {
-         return result as T
+-    return this.mutate(scope, key, async (resolvedScope) => {
++    const result = await this.mutate(scope, key, async (resolvedScope) => {
+       if (this.backend === 'redis' && canApplyLocally(ops)) {
+         const oldValue = await this.sdk.trigger<{ scope: string; key: string }, unknown>({
+           function_id: 'state::get', payload: { scope: resolvedScope, key },
+@@ -268,6 +273,8 @@ export class StateKV {
+         payload: { scope: resolvedScope, key, ops },
        })
-     }
--    return this.sdk.trigger<{ scope: string; key: string; ops: UpdateOp[] }, T>({
-+    const result = await this.sdk.trigger<{ scope: string; key: string; ops: UpdateOp[] }, T>({
-       function_id: 'state::update',
-       payload: { scope, key, ops },
      })
-+    noteObservationWrite(this, scope, key, (result as Partial<UpdateResult> | null)?.new_value ?? undefined)
++    this.observationTally.noteWrite(scope, key, (result as Partial<UpdateResult> | null)?.new_value ?? undefined)
 +    return result
    }
  
    async delete(scope: string, key: string): Promise<void> {
--    return this.sdk.trigger<{ scope: string; key: string }, void>({
-+    await this.sdk.trigger<{ scope: string; key: string }, void>({
-       function_id: 'state::delete',
-       payload: { scope, key },
-     })
-+    noteObservationWrite(this, scope, key, null)
+@@ -277,6 +284,17 @@ export class StateKV {
+         payload: { scope: resolvedScope, key },
+       })
+     }, undefined, 'delete')
++    this.observationTally.noteWrite(scope, key, null)
++  }
++
++  // Running totals of a session's observations, kept from this store's own
++  // writes so capture and compression don't list the session on every write.
++  observationTotals(sessionId: string, excludeId?: string): Promise<ObservationRowTotals | null> {
++    return this.observationTally.totals(sessionId, excludeId)
++  }
++
++  findObservation(sessionId: string, id: string): Promise<CompressedObservation | undefined> {
++    return this.observationTally.find(sessionId, id)
    }
  
    async list<T = unknown>(scope: string): Promise<T[]> {
 diff --git a/src/state/observation-tally.ts b/src/state/observation-tally.ts
 new file mode 100644
-index 0000000..9ca1bcc
+index 0000000..ea42464
 --- /dev/null
 +++ b/src/state/observation-tally.ts
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,177 @@
 +import type { CompressedObservation } from "../types.js";
 +import { payloadByteLength } from "./frame-guard.js";
 +
-+// Running per-session totals of a session's observation scope, so the source
-+// budget doesn't list the whole scope on every write. A session's scope grows
-+// without bound, and once it outgrows one engine frame a list can't be read at
-+// all. Every write to an observation scope must be reported through
-+// noteObservationWrite (StateKV does this); totals load with one list the first
-+// time a session needs them.
++// Running per-session totals of a session's observation scope, so capture and
++// compression don't list the whole scope on every write. A session's scope
++// grows without bound, and once it outgrows one engine frame a list can't be
++// read at all. StateKV owns one tally and reports every write it makes; a
++// session's totals load with one list the first time they're needed.
 +
 +const OBSERVATION_SCOPE_PREFIX = "mem:obs:";
 +const MAX_TRACKED_SESSIONS = 64;
@@ -254,32 +285,22 @@ index 0000000..9ca1bcc
 +
 +type RowContribution = { bytes: number; sourceBytes: number };
 +
++// Rows are keyed by storage key, which is the observation id for every row
++// agentmemory writes. A list returns values only, so loaded rows are keyed by
++// their id; a write that breaks that assumption drops the session's totals.
 +type SessionTally = {
 +  rows: Map<string, RowContribution>;
 +  bytes: number;
 +  sourceBytes: number;
 +};
 +
-+type KvTallies = {
-+  sessions: Map<string, SessionTally>;
-+  writes: Map<string, number>;
-+  unreadable: Set<string>;
-+};
++type ListRows = (scope: string) => Promise<CompressedObservation[]>;
 +
-+type ListingKV = { list<T = unknown>(scope: string): Promise<T[]> };
-+
-+const byKv = new WeakMap<object, KvTallies>();
-+
-+function talliesFor(kv: object): KvTallies {
-+  let tallies = byKv.get(kv);
-+  if (!tallies) {
-+    tallies = { sessions: new Map(), writes: new Map(), unreadable: new Set() };
-+    byKv.set(kv, tallies);
-+  }
-+  return tallies;
++function isRow(value: unknown): value is CompressedObservation {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
 +}
 +
-+export function observationRowContribution(row: CompressedObservation): RowContribution {
++function contribution(row: CompressedObservation): RowContribution {
 +  return {
 +    bytes: payloadByteLength(row),
 +    sourceBytes: row.source ? payloadByteLength(row.source) + 10 : 0,
@@ -290,172 +311,152 @@ index 0000000..9ca1bcc
 +  let bytes = 0;
 +  let sourceBytes = 0;
 +  for (const row of rows) {
-+    const c = observationRowContribution(row);
++    const c = contribution(row);
 +    bytes += c.bytes;
 +    sourceBytes += c.sourceBytes;
 +  }
 +  return { rows: rows.length, bytes, sourceBytes };
 +}
 +
-+function isRow(value: unknown): value is CompressedObservation {
-+  return typeof value === "object" && value !== null && !Array.isArray(value);
++export class ObservationTally {
++  private readonly sessions = new Map<string, SessionTally>();
++  private readonly writes = new Map<string, number>();
++  private readonly unreadable = new Set<string>();
++
++  constructor(private readonly listRows: ListRows) {}
++
++  // value: the row now stored, null when the key was deleted, or undefined when
++  // the new value isn't known (the session's totals are dropped and reload).
++  noteWrite(scope: string, key: string, value: unknown): void {
++    if (!scope.startsWith(OBSERVATION_SCOPE_PREFIX)) return;
++    const sessionId = scope.slice(OBSERVATION_SCOPE_PREFIX.length);
++    this.writes.set(sessionId, (this.writes.get(sessionId) ?? 0) + 1);
++    const tally = this.sessions.get(sessionId);
++    if (!tally) return;
++    const previous = tally.rows.get(key);
++    const stored = isRow(value) ? value : null;
++    if (value === undefined || (value === null && !previous) || (stored && stored.id !== key)) {
++      this.sessions.delete(sessionId);
++      return;
++    }
++    if (previous) {
++      tally.bytes -= previous.bytes;
++      tally.sourceBytes -= previous.sourceBytes;
++      tally.rows.delete(key);
++    }
++    if (stored) {
++      const next = contribution(stored);
++      tally.rows.set(key, next);
++      tally.bytes += next.bytes;
++      tally.sourceBytes += next.sourceBytes;
++    }
++  }
++
++  // Totals for the session's stored observations, leaving out excludeId (the
++  // row a write is about to replace). Null when the scope can't be read.
++  async totals(sessionId: string, excludeId?: string): Promise<ObservationRowTotals | null> {
++    let tally = this.cached(sessionId);
++    if (!tally && !this.unreadable.has(sessionId)) {
++      try {
++        tally = (await this.load(sessionId)).tally;
++      } catch {
++        this.unreadable.add(sessionId);
++      }
++    }
++    if (!tally) return null;
++    const excluded = excludeId ? tally.rows.get(excludeId) : undefined;
++    return {
++      rows: tally.rows.size - (excluded ? 1 : 0),
++      bytes: tally.bytes - (excluded?.bytes ?? 0),
++      sourceBytes: tally.sourceBytes - (excluded?.sourceBytes ?? 0),
++    };
++  }
++
++  // The stored row with this id, wherever it's keyed. Lists the scope only when
++  // the totals aren't loaded yet or say such a row exists; a list error throws.
++  async find(sessionId: string, id: string): Promise<CompressedObservation | undefined> {
++    const tally = this.cached(sessionId);
++    if (tally && !tally.rows.has(id)) return undefined;
++    const { rows } = await this.load(sessionId);
++    return rows.find((row) => row.id === id);
++  }
++
++  private cached(sessionId: string): SessionTally | undefined {
++    const tally = this.sessions.get(sessionId);
++    if (tally) {
++      this.sessions.delete(sessionId);
++      this.sessions.set(sessionId, tally);
++    }
++    return tally;
++  }
++
++  private async load(sessionId: string): Promise<{ rows: CompressedObservation[]; tally: SessionTally }> {
++    const writesBefore = this.writes.get(sessionId) ?? 0;
++    const rows = (await this.listRows(`${OBSERVATION_SCOPE_PREFIX}${sessionId}`)).filter(isRow);
++    this.unreadable.delete(sessionId);
++    const tally: SessionTally = { rows: new Map(), bytes: 0, sourceBytes: 0 };
++    for (const row of rows) {
++      const c = contribution(row);
++      const previous = tally.rows.get(row.id);
++      if (previous) {
++        tally.bytes -= previous.bytes;
++        tally.sourceBytes -= previous.sourceBytes;
++      }
++      tally.rows.set(row.id, c);
++      tally.bytes += c.bytes;
++      tally.sourceBytes += c.sourceBytes;
++    }
++    // A write that landed while the list was in flight may or may not be in it,
++    // so the result is good for this call only.
++    if ((this.writes.get(sessionId) ?? 0) === writesBefore) {
++      this.sessions.set(sessionId, tally);
++      if (this.sessions.size > MAX_TRACKED_SESSIONS) {
++        const oldest = this.sessions.keys().next().value;
++        if (oldest !== undefined) this.sessions.delete(oldest);
++      }
++    }
++    return { rows, tally };
++  }
 +}
 +
-+// value: the row now stored, null when the key was deleted, or undefined when
-+// the new value isn't known (the session's totals are dropped and reload).
-+export function noteObservationWrite(kv: object, scope: string, key: string, value: unknown): void {
-+  if (!scope.startsWith(OBSERVATION_SCOPE_PREFIX)) return;
-+  const sessionId = scope.slice(OBSERVATION_SCOPE_PREFIX.length);
-+  const tallies = talliesFor(kv);
-+  tallies.writes.set(sessionId, (tallies.writes.get(sessionId) ?? 0) + 1);
-+  const tally = tallies.sessions.get(sessionId);
-+  if (!tally) return;
-+  if (value === undefined) {
-+    tallies.sessions.delete(sessionId);
-+    return;
-+  }
-+  const previous = tally.rows.get(key);
-+  if (previous) {
-+    tally.bytes -= previous.bytes;
-+    tally.sourceBytes -= previous.sourceBytes;
-+    tally.rows.delete(key);
-+  }
-+  if (isRow(value)) {
-+    const next = observationRowContribution(value);
-+    tally.rows.set(key, next);
-+    tally.bytes += next.bytes;
-+    tally.sourceBytes += next.sourceBytes;
-+  }
-+}
++// A store that keeps an ObservationTally (StateKV). Any other store is listed
++// on every call, as upstream does.
++type ObservationStore = {
++  list<T = unknown>(scope: string): Promise<T[]>;
++  observationTotals?(sessionId: string, excludeId?: string): Promise<ObservationRowTotals | null>;
++  findObservation?(sessionId: string, id: string): Promise<CompressedObservation | undefined>;
++};
 +
-+async function loadTally(kv: ListingKV, tallies: KvTallies, sessionId: string): Promise<SessionTally | null> {
-+  const cached = tallies.sessions.get(sessionId);
-+  if (cached) {
-+    tallies.sessions.delete(sessionId);
-+    tallies.sessions.set(sessionId, cached);
-+    return cached;
-+  }
-+  if (tallies.unreadable.has(sessionId)) return null;
-+  const writesBefore = tallies.writes.get(sessionId) ?? 0;
-+  let rows: CompressedObservation[];
-+  try {
-+    rows = (await kv.list<CompressedObservation>(`${OBSERVATION_SCOPE_PREFIX}${sessionId}`)).filter(isRow);
-+  } catch {
-+    tallies.unreadable.add(sessionId);
-+    return null;
-+  }
-+  const tally: SessionTally = { rows: new Map(), bytes: 0, sourceBytes: 0 };
-+  for (const row of rows) {
-+    const c = observationRowContribution(row);
-+    tally.rows.set(row.id, c);
-+    tally.bytes += c.bytes;
-+    tally.sourceBytes += c.sourceBytes;
-+  }
-+  // A write that landed while the list was in flight may or may not be in it,
-+  // so the result is good for this call only.
-+  if ((tallies.writes.get(sessionId) ?? 0) !== writesBefore) return tally;
-+  tallies.sessions.set(sessionId, tally);
-+  if (tallies.sessions.size > MAX_TRACKED_SESSIONS) {
-+    const oldest = tallies.sessions.keys().next().value;
-+    if (oldest !== undefined) tallies.sessions.delete(oldest);
-+  }
-+  return tally;
-+}
-+
-+// Totals for the session's stored observations, leaving out excludeId (the row
-+// a write is about to replace). Null when the scope can't be read.
 +export async function sessionObservationTotals(
-+  kv: ListingKV,
++  kv: ObservationStore,
 +  sessionId: string,
 +  excludeId?: string,
 +): Promise<ObservationRowTotals | null> {
-+  const tally = await loadTally(kv, talliesFor(kv), sessionId);
-+  if (!tally) return null;
-+  const excluded = excludeId ? tally.rows.get(excludeId) : undefined;
-+  return {
-+    rows: tally.rows.size - (excluded ? 1 : 0),
-+    bytes: tally.bytes - (excluded?.bytes ?? 0),
-+    sourceBytes: tally.sourceBytes - (excluded?.sourceBytes ?? 0),
-+  };
++  if (kv.observationTotals) return kv.observationTotals(sessionId, excludeId);
++  const rows = await kv.list<CompressedObservation>(`${OBSERVATION_SCOPE_PREFIX}${sessionId}`);
++  return observationRowTotals(rows.filter((row) => isRow(row) && row.id !== excludeId));
 +}
-diff --git a/test/helpers/mocks.ts b/test/helpers/mocks.ts
-index 7b3fd33..9dd8b36 100644
---- a/test/helpers/mocks.ts
-+++ b/test/helpers/mocks.ts
-@@ -1,5 +1,6 @@
- import { vi } from "vitest";
- import { KV } from "../../src/state/schema.js";
-+import { noteObservationWrite } from "../../src/state/observation-tally.js";
- 
- type Handler = (data: unknown) => Promise<unknown>;
- 
-@@ -7,9 +8,11 @@ export function currentAuditScope(): string {
-   return KV.auditMonth(new Date().toISOString().slice(0, 7));
- }
- 
-+// Reports observation writes like StateKV does, so the observation tally
-+// stays in step with the store.
- export function mockKV() {
-   const store = new Map<string, Map<string, unknown>>();
--  return {
-+  const kv = {
-     store,
-     get: async <T>(scope: string, key: string): Promise<T | null> => {
-       return (store.get(scope)?.get(key) as T) ?? null;
-@@ -24,20 +27,24 @@ export function mockKV() {
-       const value = (entries.get(key) as Record<string, unknown>) ?? {};
-       for (const u of updates) value[u.path] = u.value;
-       entries.set(key, value);
-+      noteObservationWrite(kv, scope, key, value);
-     },
-     set: async <T>(scope: string, key: string, data: T): Promise<T> => {
-       if (!store.has(scope)) store.set(scope, new Map());
-       store.get(scope)!.set(key, data);
-+      noteObservationWrite(kv, scope, key, data);
-       return data;
-     },
-     delete: async (scope: string, key: string): Promise<void> => {
-       store.get(scope)?.delete(key);
-+      noteObservationWrite(kv, scope, key, null);
-     },
-     list: async <T>(scope: string): Promise<T[]> => {
-       const entries = store.get(scope);
-       return entries ? (Array.from(entries.values()) as T[]) : [];
-     },
-   };
-+  return kv;
- }
- 
- export function mockSdk(opts?: { looseTrigger?: boolean }) {
-diff --git a/test/live-source-budget.test.ts b/test/live-source-budget.test.ts
-index 9958701..695e8f6 100644
---- a/test/live-source-budget.test.ts
-+++ b/test/live-source-budget.test.ts
-@@ -8,6 +8,7 @@ import { SESSION_SOURCE_MAX_BYTES } from "../src/functions/observation-source-bu
- import { getSearchIndex, setEmbeddingProvider, setVectorIndex } from "../src/functions/search.js";
- import { payloadByteLength, SAFE_PAYLOAD_BYTES } from "../src/state/frame-guard.js";
- import { KV } from "../src/state/schema.js";
-+import { noteObservationWrite } from "../src/state/observation-tally.js";
- 
- vi.mock("../src/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
- 
-@@ -33,6 +34,7 @@ function rig(mode: "observe" | "compress") {
-     set: async (key: string, id: string, value: unknown) => {
-       if (!store.has(key)) store.set(key, new Map());
-       store.get(key)!.set(id, value);
-+      noteObservationWrite(kv, key, id, value);
-       return value;
-     },
-     update: vi.fn(),
++
++export async function findSessionObservation(
++  kv: ObservationStore,
++  sessionId: string,
++  id: string,
++): Promise<CompressedObservation | undefined> {
++  if (kv.findObservation) return kv.findObservation(sessionId, id);
++  const rows = await kv.list<CompressedObservation>(`${OBSERVATION_SCOPE_PREFIX}${sessionId}`);
++  return rows.find((row) => row?.id === id);
++}
 diff --git a/test/observation-scope-reads.test.ts b/test/observation-scope-reads.test.ts
 new file mode 100644
-index 0000000..4b5b0e1
+index 0000000..92e8e1f
 --- /dev/null
 +++ b/test/observation-scope-reads.test.ts
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,187 @@
 +import { describe, it, expect, vi, afterEach } from "vitest";
-+import { mockKV, mockSdk } from "./helpers/mocks.js";
-+import { observationRowTotals, sessionObservationTotals } from "../src/state/observation-tally.js";
++import { applyUpdateOps, StateKV } from "../src/state/kv.js";
++import { KV } from "../src/state/schema.js";
++import { observationRowTotals } from "../src/state/observation-tally.js";
++import { budgetLiveObservationSource } from "../src/functions/observation-source-budget.js";
 +import type { CompressedObservation } from "../src/types.js";
 +
 +vi.mock("../src/logger.js", () => ({
@@ -463,9 +464,11 @@ index 0000000..4b5b0e1
 +}));
 +
 +const SESSION = "ses_scope_reads";
-+const SCOPE = `mem:obs:${SESSION}`;
++const SCOPE = KV.observations(SESSION);
 +const xml =
-+  "<type>file_read</type><title>Read configuration</title><facts><fact>Port configured</fact></facts><narrative>Read the configuration file.</narrative><concepts><concept>config</concept></concepts><files></files><importance>5</importance>";
++  "<observation><type>file_read</type><title>Read configuration</title><facts><fact>Port configured</fact></facts><narrative>Read the configuration file.</narrative><concepts><concept>config</concept></concepts><files></files><importance>5</importance></observation>";
++
++type Call = { function_id: string; payload: { scope?: string; key?: string; value?: unknown; ops?: Parameters<typeof applyUpdateOps>[1] } };
 +
 +function payload(observationId?: string) {
 +  return {
@@ -481,14 +484,14 @@ index 0000000..4b5b0e1
 +  };
 +}
 +
-+function storedRow(id: string): CompressedObservation {
++function storedRow(id: string, narrative = "Read a file."): CompressedObservation {
 +  return {
 +    id,
 +    sessionId: SESSION,
 +    timestamp: new Date().toISOString(),
 +    type: "file_read",
 +    title: "Read",
-+    narrative: "Read a file.",
++    narrative,
 +    facts: [],
 +    concepts: [],
 +    files: [],
@@ -496,15 +499,51 @@ index 0000000..4b5b0e1
 +  } as CompressedObservation;
 +}
 +
-+function countingKV() {
-+  const kv = mockKV();
-+  const listed: string[] = [];
-+  const list = kv.list;
-+  kv.list = async <T>(scope: string): Promise<T[]> => {
-+    listed.push(scope);
-+    return list<T>(scope);
++// A real StateKV over an in-memory engine, counting lists of the session's scope.
++function rig(options: { unlistable?: boolean } = {}) {
++  const data = new Map<string, Map<string, unknown>>();
++  const handlers = new Map<string, (input: unknown) => Promise<unknown>>();
++  let lists = 0;
++  const sdk = {
++    registerFunction: (idOrOpts: string | { id: string }, handler: (input: unknown) => Promise<unknown>) =>
++      handlers.set(typeof idOrOpts === "string" ? idOrOpts : idOrOpts.id, handler),
++    registerTrigger: vi.fn(),
++    trigger: async (call: Call): Promise<unknown> => {
++      if (!call.function_id.startsWith("state::")) return null;
++      const scope = call.payload.scope!;
++      if (!data.has(scope)) data.set(scope, new Map());
++      const entries = data.get(scope)!;
++      const key = call.payload.key!;
++      switch (call.function_id) {
++        case "state::get":
++          return structuredClone(entries.get(key) ?? null);
++        case "state::list":
++          if (scope === SCOPE) {
++            lists++;
++            if (options.unlistable) throw new Error("Max payload size exceeded");
++          }
++          return structuredClone([...entries.values()]);
++        case "state::list_keys":
++          return [...entries.keys()];
++        case "state::set":
++          entries.set(key, structuredClone(call.payload.value));
++          return call.payload.value;
++        case "state::delete":
++          return entries.delete(key);
++        case "state::update": {
++          const old_value = structuredClone(entries.get(key) ?? null);
++          const new_value = applyUpdateOps(old_value, call.payload.ops!);
++          entries.set(key, new_value);
++          return { old_value, new_value, errors: [] };
++        }
++      }
++      throw new Error(`Unexpected state invocation: ${call.function_id}`);
++    },
 +  };
-+  return { kv, listed: () => listed.filter((s) => s === SCOPE).length };
++  const kv = new StateKV(sdk as never);
++  const call = (id: string, input: unknown) => handlers.get(id)!(input) as Promise<Record<string, unknown>>;
++  const stored = () => [...(data.get(SCOPE)?.values() ?? [])] as CompressedObservation[];
++  return { sdk, kv, call, stored, lists: () => lists };
 +}
 +
 +describe("observation scope reads", () => {
@@ -512,106 +551,91 @@ index 0000000..4b5b0e1
 +    vi.unstubAllEnvs();
 +  });
 +
-+  it("observe with auto-compress and no cap never lists the scope", async () => {
-+    vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "true");
++  it.each(["true", "false"])("observe lists the session once across writes (auto-compress %s)", async (autoCompress) => {
++    vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", autoCompress);
 +    const { registerObserveFunction } = await import("../src/functions/observe.js");
-+    const sdk = mockSdk({ looseTrigger: true });
-+    const { kv, listed } = countingKV();
-+    registerObserveFunction(sdk as never, kv as never);
++    const r = rig();
++    registerObserveFunction(r.sdk as never, r.kv);
 +
-+    for (let i = 0; i < 5; i++) await sdk.trigger("mem::observe", payload());
-+    const durable = (await sdk.trigger("mem::observe", payload("obs_durable_00000001"))) as { observationId?: string };
++    for (let i = 0; i < 5; i++) await r.call("mem::observe", payload());
++    const durable = await r.call("mem::observe", payload("obs_durable_00000001"));
++    const replay = await r.call("mem::observe", payload("obs_durable_00000001"));
 +
 +    expect(durable.observationId).toBe("obs_durable_00000001");
-+    expect(listed()).toBe(0);
++    expect(replay).toMatchObject({ deduplicated: true, existing: true });
++    expect(r.stored()).toHaveLength(6);
++    expect(r.lists()).toBe(1);
 +  });
 +
-+  it("observe dedups a stored durable id with a single get", async () => {
-+    vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "true");
-+    const { registerObserveFunction } = await import("../src/functions/observe.js");
-+    const sdk = mockSdk({ looseTrigger: true });
-+    const { kv, listed } = countingKV();
-+    registerObserveFunction(sdk as never, kv as never);
-+    await kv.set(SCOPE, "obs_durable_00000002", storedRow("obs_durable_00000002"));
-+
-+    const result = (await sdk.trigger("mem::observe", payload("obs_durable_00000002"))) as {
-+      deduplicated?: boolean;
-+      existing?: boolean;
-+    };
-+
-+    expect(result).toMatchObject({ deduplicated: true, existing: true });
-+    expect(listed()).toBe(0);
-+  });
-+
-+  it("observe enforces the per-session cap with one list across writes", async () => {
++  it("a capped session lists its scope only to pick eviction victims at the cap", async () => {
 +    vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "false");
 +    const { registerObserveFunction } = await import("../src/functions/observe.js");
-+    const sdk = mockSdk({ looseTrigger: true });
-+    const { kv, listed } = countingKV();
-+    registerObserveFunction(sdk as never, kv as never, undefined, 3);
++    const r = rig();
++    registerObserveFunction(r.sdk as never, r.kv, undefined, 3);
 +
-+    const results = [];
-+    for (let i = 0; i < 4; i++) results.push((await sdk.trigger("mem::observe", payload())) as { success?: boolean });
++    for (let i = 0; i < 3; i++) await r.call("mem::observe", payload());
++    expect(r.lists()).toBe(1);
 +
-+    expect(results.slice(0, 3).every((r) => r.success !== false)).toBe(true);
-+    expect(results[3]).toMatchObject({ success: false });
-+    expect(listed()).toBe(1);
-+  });
++    for (let i = 0; i < 2; i++) expect(typeof (await r.call("mem::observe", payload())).observationId).toBe("string");
 +
-+  it("synthetic observe budgets sources with one list across writes", async () => {
-+    vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "false");
-+    const { registerObserveFunction } = await import("../src/functions/observe.js");
-+    const sdk = mockSdk({ looseTrigger: true });
-+    const { kv, listed } = countingKV();
-+    registerObserveFunction(sdk as never, kv as never);
-+
-+    for (let i = 0; i < 5; i++) await sdk.trigger("mem::observe", payload());
-+
-+    expect(listed()).toBe(1);
++    expect(r.stored()).toHaveLength(3);
++    expect(r.lists()).toBe(1 + 2);
 +  });
 +
 +  it("compress budgets sources with one list across writes", async () => {
 +    const { registerCompressFunction } = await import("../src/functions/compress.js");
-+    const sdk = mockSdk({ looseTrigger: true });
-+    const { kv, listed } = countingKV();
-+    registerCompressFunction(sdk as never, kv as never, { name: "test", compress: vi.fn(async () => xml), summarize: vi.fn() } as never);
++    const r = rig();
++    registerCompressFunction(r.sdk as never, r.kv, { name: "test", compress: vi.fn(async () => xml), summarize: vi.fn() } as never);
 +
 +    for (let i = 0; i < 5; i++) {
 +      const id = `obs_compress_${String(i).padStart(8, "0")}`;
 +      const raw = { id, sessionId: SESSION, timestamp: new Date().toISOString(), hookType: "post_tool_use", toolName: "Read", toolOutput: "out", raw: {} };
-+      const result = (await sdk.trigger("mem::compress", { observationId: id, sessionId: SESSION, raw })) as { success?: boolean };
-+      expect(result.success).toBe(true);
++      await r.kv.set(SCOPE, id, raw);
++      expect((await r.call("mem::compress", { observationId: id, sessionId: SESSION, raw })).success).toBe(true);
 +    }
 +
-+    expect(listed()).toBe(1);
++    expect(r.lists()).toBe(1);
 +  });
 +
-+  it("keeps running totals equal to the stored rows through sets, replacements and deletes", async () => {
-+    const { kv } = countingKV();
-+    await kv.set(SCOPE, "a", storedRow("a"));
-+    expect(await sessionObservationTotals(kv, SESSION)).toEqual(observationRowTotals([storedRow("a")]));
++  it("keeps running totals equal to the stored rows through sets, updates, replacements and deletes", async () => {
++    const r = rig();
++    await r.kv.set(SCOPE, "a", storedRow("a"));
++    expect(await r.kv.observationTotals(SESSION)).toEqual(observationRowTotals(r.stored()));
 +
-+    const replaced = { ...storedRow("a"), narrative: "A much longer narrative than before." };
-+    await kv.set(SCOPE, "a", replaced);
-+    await kv.set(SCOPE, "b", storedRow("b"));
-+    await kv.set(SCOPE, "c", storedRow("c"));
-+    await kv.delete(SCOPE, "b");
++    await r.kv.set(SCOPE, "a", storedRow("a", "A much longer narrative than before."));
++    await r.kv.set(SCOPE, "b", storedRow("b"));
++    await r.kv.set(SCOPE, "c", storedRow("c"));
++    await r.kv.update(SCOPE, "c", [{ type: "set", path: "title", value: "Read the whole file" }]);
++    await r.kv.delete(SCOPE, "b");
 +
-+    const rows = await kv.list<CompressedObservation>(SCOPE);
-+    expect(await sessionObservationTotals(kv, SESSION)).toEqual(observationRowTotals(rows));
-+    expect(await sessionObservationTotals(kv, SESSION, "a")).toEqual(observationRowTotals([storedRow("c")]));
++    expect(await r.kv.observationTotals(SESSION)).toEqual(observationRowTotals(r.stored()));
++    expect(await r.kv.observationTotals(SESSION, "a")).toEqual(observationRowTotals(r.stored().filter((row) => row.id !== "a")));
++    expect(r.lists()).toBe(1);
 +  });
 +
-+  it("drops the source rather than failing when the scope can't be read", async () => {
-+    const { budgetLiveObservationSource } = await import("../src/functions/observation-source-budget.js");
-+    const { kv } = countingKV();
-+    kv.list = async () => {
-+      throw new Error("Max payload size exceeded");
-+    };
++  it("reloads the totals after a write it can't attribute to a row", async () => {
++    const r = rig();
++    await r.kv.set(SCOPE, "a", storedRow("a"));
++    await r.kv.observationTotals(SESSION);
++    await r.kv.set(SCOPE, "legacy-key", storedRow("b"));
++
++    expect(await r.kv.observationTotals(SESSION)).toEqual(observationRowTotals(r.stored()));
++    expect(r.lists()).toBe(2);
++  });
++
++  it("keeps the summary and drops the source when the session can't be listed", async () => {
++    vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "false");
++    const { registerObserveFunction } = await import("../src/functions/observe.js");
++    const r = rig({ unlistable: true });
++    registerObserveFunction(r.sdk as never, r.kv);
++
++    const result = await r.call("mem::observe", payload());
++
++    expect(await r.kv.observationTotals(SESSION)).toBeNull();
++    expect(r.stored()).toHaveLength(1);
++    expect(r.stored()[0]).toMatchObject({ id: result.observationId });
++    expect(r.stored()[0]!.source).toBeUndefined();
 +    const row = { ...storedRow("big"), source: { hookType: "post_tool_use", toolName: "Read", originalBytes: 3 } } as CompressedObservation;
-+
-+    const totals = await sessionObservationTotals(kv, SESSION);
-+    expect(totals).toBeNull();
-+    expect(budgetLiveObservationSource(row, totals).source).toBeUndefined();
++    expect(budgetLiveObservationSource(row, null).source).toBeUndefined();
 +  });
 +});
