@@ -1,0 +1,78 @@
+diff --git a/src/mcp/rest-proxy.ts b/src/mcp/rest-proxy.ts
+index 91a6732..982074b 100644
+--- a/src/mcp/rest-proxy.ts
++++ b/src/mcp/rest-proxy.ts
+@@ -11,7 +11,7 @@ function probeTimeoutMs(): number {
+   return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_HEALTH_PROBE_TIMEOUT_MS;
+ }
+ 
+-function forceProxy(): boolean {
++export function forceProxy(): boolean {
+   const raw = process.env["AGENTMEMORY_FORCE_PROXY"];
+   return raw === "1" || raw === "true";
+ }
+diff --git a/src/mcp/standalone.ts b/src/mcp/standalone.ts
+index b173934..f0fad58 100644
+--- a/src/mcp/standalone.ts
++++ b/src/mcp/standalone.ts
+@@ -10,6 +10,7 @@ import { queryAudit } from "../functions/audit.js";
+ import {
+   resolveHandle,
+   invalidateHandle,
++  forceProxy,
+   ProxyCallError,
+   type Handle,
+   type ProxyHandle,
+@@ -411,10 +412,17 @@ export async function handleToolCall(
+     try {
+       return await handleProxy(validated, handle);
+     } catch (err) {
++      const reason = err instanceof Error ? err.message : String(err);
++      invalidateHandle();
++      // A forced proxy has no local store worth answering from: a fallback
++      // would return empty searches and keep saves where no server sees them.
++      if (forceProxy()) {
++        process.stderr.write(`[@agentmemory/mcp] proxy call failed for ${toolName}: ${reason}\n`);
++        throw err;
++      }
+       process.stderr.write(
+-        `[@agentmemory/mcp] proxy call failed for ${toolName}: ${err instanceof Error ? err.message : String(err)}; invalidating handle and falling back to local KV\n`,
++        `[@agentmemory/mcp] proxy call failed for ${toolName}: ${reason}; invalidating handle and falling back to local KV\n`,
+       );
+-      invalidateHandle();
+     }
+   }
+   return handleLocal(validated, kvInstance);
+diff --git a/test/mcp-standalone-proxy.test.ts b/test/mcp-standalone-proxy.test.ts
+index fa0dbcf..977b09e 100644
+--- a/test/mcp-standalone-proxy.test.ts
++++ b/test/mcp-standalone-proxy.test.ts
+@@ -356,6 +356,28 @@ describe("@agentmemory/mcp standalone — server proxy", () => {
+     }
+   });
+ 
++  it("AGENTMEMORY_FORCE_PROXY=1 surfaces a failed call instead of answering from local KV", async () => {
++    process.env["AGENTMEMORY_FORCE_PROXY"] = "1";
++    installFetch((url) => {
++      if (url.endsWith("/agentmemory/remember") || url.endsWith("/agentmemory/smart-search")) {
++        throw new Error("The operation was aborted due to timeout");
++      }
++      return new Response("not found", { status: 404 });
++    });
++    const localKv = new InMemoryKV();
++    try {
++      await expect(
++        handleToolCall("memory_save", { content: "must not stay local" }, localKv),
++      ).rejects.toThrow(/aborted due to timeout/);
++      await expect(
++        handleToolCall("memory_smart_search", { query: "anything" }, localKv),
++      ).rejects.toThrow(/aborted due to timeout/);
++      expect(await localKv.list("mem:memories")).toHaveLength(0);
++    } finally {
++      delete process.env["AGENTMEMORY_FORCE_PROXY"];
++    }
++  });
++
+   it("logs probe failure to stderr so sandboxed clients can diagnose silently dropped tools", async () => {
+     installFetch((url) => {
+       if (url.endsWith("/agentmemory/livez")) {

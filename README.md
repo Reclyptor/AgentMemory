@@ -28,6 +28,11 @@ The build fails if one stops applying.
   object merged into every OpenAI-compatible chat request. The cluster uses it
   to send a vLLM `priority`, so agentmemory's background work yields to
   interactive agents.
+- `local-force-proxy-no-fallback.patch`: with `AGENTMEMORY_FORCE_PROXY` set,
+  a failed or timed-out server call is returned as an error instead of being
+  answered from the shim's local in-memory store. The fallback returned empty
+  searches as if nothing matched, and kept saves where no server would see
+  them. The cluster's claude.ai bridge sets the variable.
 - `local-graph-retrieval-shared-index.patch`: graph retrieval builds the node
   index and adjacency once per query instead of once per matched entity.
   Search runs graph retrieval whenever the query names an entity (any
