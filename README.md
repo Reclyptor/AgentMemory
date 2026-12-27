@@ -28,6 +28,14 @@ The build fails if one stops applying.
   object merged into every OpenAI-compatible chat request. The cluster uses it
   to send a vLLM `priority`, so agentmemory's background work yields to
   interactive agents.
+- `local-graph-retrieval-shared-index.patch`: graph retrieval builds the node
+  index and adjacency once per query instead of once per matched entity.
+  Search runs graph retrieval whenever the query names an entity (any
+  capitalized word), and each traversal rebuilt both maps from the whole graph,
+  so a query matching many nodes spent minutes in rebuilds and garbage
+  collection with the event loop blocked ("Silver" took 45 s, "Kubernetes"
+  over 3 min). Upstream has since replaced this traversal with indexed
+  adjacency postings; drop the patch when the pin moves past that.
 - `local-observation-scope-reads.patch`: `mem::observe` and `mem::compress`
   stop listing the session's whole observation scope on every write. Observe
   dedups a durable id with one `state::get`; the per-session cap and the source
